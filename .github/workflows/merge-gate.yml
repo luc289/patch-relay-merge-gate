@@ -1,0 +1,122 @@
+# Merge gate: asks ServiceNow to approve a PR before it can merge into main.
+#
+# Flow: PR event -> this job POSTs the PR payload to the ServiceNow Scripted REST API
+#       -> ServiceNow creates x_coax_merge_request, runs the decision table, requests approval
+#       -> ServiceNow sets commit status "servicenow/approval" on the PR head SHA
+#       -> required status check in the ruleset + auto-merge = PR merges itself on approval.
+#
+# Required repository secrets:
+#   SN_INSTANCE_URL         https://<instance>.service-now.com
+#   SN_MERGE_GATE_USER      ServiceNow integration user (role x_coax_merge.integration)
+#   SN_MERGE_GATE_PASSWORD  its password (or swap for OAuth, see docs/SETUP.md)
+#
+# Uses pull_request (not pull_request_target): PRs from forks get no secrets and are not gated.
+
+name: merge-gate
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: write        # needed by `gh pr merge --auto`
+  pull-requests: write
+  statuses: write        # to set the initial "pending" status
+
+concurrency:
+  group: merge-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  request-approval:
+    name: request-approval
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Collect PR facts
+        id: facts
+        run: |
+          set -euo pipefail
+          # Changed files (API pages up to 3000 files)
+          gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename' > paths.txt
+          LABELS=$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name] | join(",")')
+
+          # Risk: an explicit risk:* label wins, otherwise derive from paths.
+          RISK=low
+          if   echo ",$LABELS," | grep -q ',risk:high,';     then RISK=high
+          elif echo ",$LABELS," | grep -q ',risk:moderate,'; then RISK=moderate
+          elif echo ",$LABELS," | grep -q ',risk:low,';      then RISK=low
+          elif grep -Eq '^(\.github/workflows/|infra/|deploy/)' paths.txt; then RISK=high
+          elif grep -Evq '^(docs/|.*\.md$)' paths.txt; then RISK=moderate
+          fi
+          echo "labels=$LABELS" >> "$GITHUB_OUTPUT"
+          echo "risk=$RISK"     >> "$GITHUB_OUTPUT"
+          echo "Risk=$RISK Labels=$LABELS Files=$(wc -l < paths.txt)"
+
+      - name: Set pending status
+        run: |
+          gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" \
+            -f state=pending \
+            -f context=servicenow/approval \
+            -f description="Waiting for ServiceNow decision"
+
+      - name: Create merge request in ServiceNow
+        id: sn
+        env:
+          SN_URL:  ${{ secrets.SN_INSTANCE_URL }}
+          SN_USER: ${{ secrets.SN_MERGE_GATE_USER }}
+          SN_PASS: ${{ secrets.SN_MERGE_GATE_PASSWORD }}
+          TITLE:   ${{ github.event.pull_request.title }}
+          AUTHOR:  ${{ github.event.pull_request.user.login }}
+          BASE:    ${{ github.event.pull_request.base.ref }}
+          HEADREF: ${{ github.event.pull_request.head.ref }}
+          PR_URL:  ${{ github.event.pull_request.html_url }}
+          LABELS:  ${{ steps.facts.outputs.labels }}
+          RISK:    ${{ steps.facts.outputs.risk }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg repo "$REPO" --argjson pr "$PR" --arg sha "$HEAD_SHA" \
+            --arg title "$TITLE" --arg author "$AUTHOR" \
+            --arg base "$BASE" --arg head "$HEADREF" --arg url "$PR_URL" \
+            --arg labels "$LABELS" --arg risk "$RISK" --arg run "$RUN_URL" \
+            --arg event "${{ github.event.action }}" \
+            --rawfile paths paths.txt \
+            '{repo:$repo, pr_number:$pr, head_sha:$sha, title:$title, author:$author,
+              base_branch:$base, head_branch:$head, pr_url:$url, run_url:$run, event:$event,
+              labels: ($labels | split(",") | map(select(length>0))),
+              paths_changed: ($paths | split("\n") | map(select(length>0))),
+              risk:$risk}' > payload.json
+
+          HTTP=$(curl -sS -o resp.json -w '%{http_code}' \
+            -u "$SN_USER:$SN_PASS" \
+            -H 'Content-Type: application/json' -H 'Accept: application/json' \
+            -X POST "$SN_URL/api/x_coax_merge/merge_gate/merge-requests" \
+            --data @payload.json)
+          cat resp.json; echo
+          if [ "$HTTP" -ge 300 ]; then
+            echo "::error::ServiceNow returned HTTP $HTTP"; exit 1
+          fi
+          echo "number=$(jq -r '.result.number' resp.json)"        >> "$GITHUB_OUTPUT"
+          echo "mode=$(jq -r '.result.approval_mode' resp.json)"   >> "$GITHUB_OUTPUT"
+          echo "url=$(jq -r '.result.record_url' resp.json)"       >> "$GITHUB_OUTPUT"
+
+      - name: Enable auto-merge
+        if: ${{ steps.sn.outputs.mode != 'deny' }}
+        run: gh pr merge "$PR" --repo "$REPO" --auto --squash || echo "::warning::auto-merge not enabled (check repo setting 'Allow auto-merge')"
+
+      - name: Summary
+        run: |
+          {
+            echo "### ServiceNow merge gate"
+            echo "- Record: [${{ steps.sn.outputs.number }}](${{ steps.sn.outputs.url }})"
+            echo "- Decision: \`${{ steps.sn.outputs.mode }}\`"
+            echo "- Risk sent: \`${{ steps.facts.outputs.risk }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
