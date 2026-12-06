@@ -1,0 +1,67 @@
+# Second control point: production deploy, gated by a DevOps Change Velocity change.
+# The merge gate (merge-gate.yml) controls what enters main; this workflow controls what
+# reaches production. DevOps CV creates the change from this job and the change policy
+# (chg_policy_approval) decides auto-approve vs CAB.
+#
+# Required secrets (from the GitHub tool created in DevOps CV, see servicenow/devops_cv/):
+#   SN_INSTANCE_URL
+#   SN_DEVOPS_INTEGRATION_TOKEN   "Copy token" on the sn_devops_tool record
+#   SN_ORCHESTRATION_TOOL_ID      sys_id of the sn_devops_tool record
+#
+# Pin the ServiceNow actions to the latest release listed on the GitHub Marketplace.
+
+name: deploy-prod
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node --test 'src/**/*.test.js'
+      - run: echo "build artifact for ${{ github.sha }}"
+
+  change:
+    # Job display name must match the stage name DevOps CV tracks.
+    name: ServiceNow change
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: ServiceNow DevOps Change
+        uses: ServiceNow/servicenow-devops-change@v3.1.0   # verify latest tag
+        with:
+          devops-integration-token: ${{ secrets.SN_DEVOPS_INTEGRATION_TOKEN }}
+          instance-url: ${{ secrets.SN_INSTANCE_URL }}
+          tool-id: ${{ secrets.SN_ORCHESTRATION_TOOL_ID }}
+          context-github: ${{ toJSON(github) }}
+          job-name: 'ServiceNow change'
+          change-request: >-
+            {"setCloseCode":"true",
+             "attributes":{
+               "short_description":"Patch Relay Merge Gate - deploy ${{ github.sha }}",
+               "description":"Automated production deploy from GitHub Actions run ${{ github.run_id }}",
+               "assignment_group":"Patch Relay Support",
+               "implementation_plan":"GitHub Actions deploy-prod workflow",
+               "backout_plan":"Redeploy previous commit",
+               "test_plan":"ci / test passed on the merged commit"}}
+          interval: '60'
+          timeout: '3600'
+
+  deploy:
+    name: deploy
+    needs: change
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - run: echo "deploying ${{ github.sha }} to production"
