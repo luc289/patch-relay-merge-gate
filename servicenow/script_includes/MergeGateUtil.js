@@ -222,13 +222,23 @@ MergeGateUtil.prototype = {
         if (!this.decisionId) { out.rule = 'fallback (x_coax_merge.decision_table_sys_id not set)'; return out; }
         try {
             var inputs = this.buildInputs(gr);
-            var resp = new sn_dt.DecisionTableAPI().getDecision(this.decisionId, inputs);
-            if (!resp || !resp.result_elements) { out.rule = 'fallback (no row matched)'; return out; }
-            var re = resp.result_elements;
-            out.mode      = re.u_approval_mode   ? (re.u_approval_mode.getValue() || 'group') : 'group';
-            out.group     = re.u_approver_group  ? (re.u_approver_group.getValue() || '') : '';
-            out.secondary = re.u_secondary_group ? (re.u_secondary_group.getValue() || '') : '';
-            out.rule      = re.u_rule_name       ? re.u_rule_name.getValue() : 'matched';
+            var list = new sn_dt.DecisionTableAPI().getDecisions(this.decisionId, inputs) || [];
+            if (!list.length) { out.rule = 'R8 default (no specific row matched)'; out.inputs = inputs; return out; }
+            // In a scoped app, result_elements is a wrapper that evaluates as falsy and whose
+            // elements return null from getValue(): never test it with `!` or `||`, read values with String().
+            var re = list[0].result_elements;
+            if (re === undefined || re === null) re = {};
+            var val = function (k) {
+                var v = re[k];
+                if (v === undefined || v === null) return '';
+                var str = String(v);
+                if (!str && typeof v.getValue === 'function') str = String(v.getValue() || '');
+                return str;
+            };
+            out.mode      = val('u_approval_mode') || 'group';
+            out.group     = val('u_approver_group');
+            out.secondary = val('u_secondary_group');
+            out.rule      = val('u_rule_name') || 'matched';
             if (out.mode === 'group' && !out.group) { out.group = this.fallbackGrp; out.rule += ' (no group returned, fallback)'; }
             out.inputs = inputs;
         } catch (e) {
